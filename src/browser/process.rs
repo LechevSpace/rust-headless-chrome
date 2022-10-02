@@ -1,18 +1,18 @@
 use std::{
     borrow::BorrowMut,
     ffi::OsStr,
-    io::{prelude::*, BufRead, BufReader},
+    io::{prelude::*, BufRead, BufReader, Stdout},
     net,
     process::{Child, Command, Stdio},
     time::Duration,
 };
 
-use anyhow::{anyhow,Result};
-use thiserror::Error;
+use anyhow::{anyhow, Result};
 use log::*;
 use rand::seq::SliceRandom;
 use rand::thread_rng;
 use regex::Regex;
+use thiserror::Error;
 use websocket::url::Url;
 #[cfg(windows)]
 use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
@@ -336,7 +336,13 @@ impl Process {
             command.envs(process_envs);
         }
 
-        let process = TemporaryProcess(command.args(&args).stderr(Stdio::piped()).spawn()?);
+        let process = TemporaryProcess(
+            command
+                .args(&args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?,
+        );
         Ok(process)
     }
 
@@ -386,7 +392,6 @@ impl Process {
         });
 
         if let Ok(output_result) = chrome_output_result {
-            
             Ok(Url::parse(&output_result?)?)
         } else {
             Err(ChromeLaunchError::PortOpenTimeout {}.into())
@@ -495,7 +500,7 @@ mod tests {
         // see https://github.com/atroche/rust-headless-chrome/issues/261
         setup();
         let lines = "[0703/145506.975691:ERROR:address_tracker_linux.cc(214)] Could not bind NETLINK socket: Permission denied (13)";
-        
+
         let reader = BufReader::new(lines.as_bytes());
         let ws_url_result = Process::ws_url_from_reader(reader);
         assert_eq!(true, ws_url_result.is_ok());
