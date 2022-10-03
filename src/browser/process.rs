@@ -1,7 +1,7 @@
 use std::{
     borrow::BorrowMut,
     ffi::OsStr,
-    io::{prelude::*, BufRead, BufReader, Stdout},
+    io::{prelude::*, BufRead, BufReader},
     net,
     process::{Child, Command, Stdio},
     time::Duration,
@@ -330,6 +330,7 @@ impl Process {
             .ok_or_else(|| anyhow!("Chrome path required"))?;
 
         info!("Launching Chrome binary at {:?}", &path);
+        trace!("with CLI arguments: {:?}", args);
         let mut command = Command::new(&path);
 
         if let Some(process_envs) = launch_options.process_envs.clone() {
