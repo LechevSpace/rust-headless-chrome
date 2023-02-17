@@ -5,17 +5,17 @@ use anyhow::{Error, Result};
 
 use thiserror::Error;
 
-use log::*;
+use log::{debug, error};
 
-use crate::{browser::tab::point::Point, protocol::cdp::CSS::CSSComputedStyleProperty};
 use crate::browser::tab::NoElementFound;
+use crate::{browser::tab::point::Point, protocol::cdp::CSS::CSSComputedStyleProperty};
 
 mod box_model;
 
 use crate::util;
 pub use box_model::{BoxModel, ElementQuad};
 
-use crate::protocol::cdp::{Page,CSS, Runtime, DOM};
+use crate::protocol::cdp::{Page, Runtime, CSS, DOM};
 
 #[derive(Debug, Error)]
 #[error("Couldnt get element quad")]
@@ -93,7 +93,7 @@ impl<'a> Element<'a> {
     /// use headless_chrome::Browser;
     ///
     /// let browser = Browser::default()?;
-    /// let initial_tab = browser.wait_for_initial_tab()?;
+    /// let initial_tab = browser.new_tab()?;
     ///
     /// let file_server = server::Server::with_dumb_html(include_str!("../../../../tests/simple.html"));
     /// let containing_element = initial_tab.navigate_to(&file_server.url())?
@@ -157,7 +157,7 @@ impl<'a> Element<'a> {
     /// use headless_chrome::Browser;
     ///
     /// let browser = Browser::default()?;
-    /// let initial_tab = browser.wait_for_initial_tab()?;
+    /// let initial_tab = browser.new_tab()?;
     ///
     /// let file_server = server::Server::with_dumb_html(include_str!("../../../../tests/simple.html"));
     /// let containing_element = initial_tab.navigate_to(&file_server.url())?
@@ -279,7 +279,7 @@ impl<'a> Element<'a> {
         args: Vec<serde_json::Value>,
         await_promise: bool,
     ) -> Result<Runtime::RemoteObject> {
-        let mut args = args.clone();
+        let mut args = args;
         let result = self
             .parent
             .call_method(Runtime::CallFunctionOn {
@@ -322,7 +322,7 @@ impl<'a> Element<'a> {
     /// Returns the inner text of an HTML Element. Returns an empty string on elements with no text.
     ///
     /// Note: .innerText and .textContent are not the same thing. See:
-    /// https://developer.mozilla.org/en-US/docs/Web/API/HTMLElement/innerText
+    /// <https://developer.mozilla.org/en-US/docs/Web/API/HTMLElement/innerText>
     ///
     /// Note: if you somehow call this on a node that's not an HTML Element (e.g. `document`), this
     /// will fail.
@@ -334,7 +334,7 @@ impl<'a> Element<'a> {
     /// use std::time::Duration;
     /// let browser = Browser::default()?;
     /// let url = "https://web.archive.org/web/20190403224553/https://en.wikipedia.org/wiki/JavaScript";
-    /// let inner_text_content = browser.wait_for_initial_tab()?
+    /// let inner_text_content = browser.new_tab()?
     ///     .navigate_to(url)?
     ///     .wait_for_element_with_custom_timeout("#Misplaced_trust_in_developers", Duration::from_secs(10))?
     ///     .get_inner_text()?;
@@ -350,6 +350,18 @@ impl<'a> Element<'a> {
                 .unwrap(),
         )?;
         Ok(text)
+    }
+
+    /// Get the full HTML contents of the element.
+    ///
+    /// Equivalent to the following JS: ```element.outerHTML```.
+    pub fn get_content(&self) -> Result<String> {
+        let html = self
+            .call_js_fn("function() { return this.outerHTML }", vec![], false)?
+            .value
+            .unwrap();
+
+        Ok(String::from(html.as_str().unwrap()))
     }
 
     pub fn get_computed_styles(&self) -> Result<Vec<CSSComputedStyleProperty>> {
@@ -387,7 +399,7 @@ impl<'a> Element<'a> {
     /// #
     /// use headless_chrome::{protocol::page::ScreenshotFormat, Browser};
     /// let browser = Browser::default()?;
-    /// let png_data = browser.wait_for_initial_tab()?
+    /// let png_data = browser.new_tab()?
     ///     .navigate_to("https://en.wikipedia.org/wiki/WebKit")?
     ///     .wait_for_element("#mw-content-text > div > table.infobox.vevent")?
     ///     .capture_screenshot(ScreenshotFormat::PNG)?;
@@ -410,7 +422,11 @@ impl<'a> Element<'a> {
 
     pub fn set_input_files(&self, file_paths: &[&str]) -> Result<&Self> {
         self.parent.call_method(DOM::SetFileInputFiles {
-            files: file_paths.to_vec().iter().map(|v| v.to_string()).collect(),
+            files: file_paths
+                .to_vec()
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect(),
             backend_node_id: Some(self.backend_node_id),
             node_id: None,
             object_id: None,
@@ -483,27 +499,27 @@ impl<'a> Element<'a> {
     }
 
     pub fn get_midpoint(&self) -> Result<Point> {
-        match self
+        if let Ok(e) = self
             .parent
             .call_method(DOM::GetContentQuads {
                 node_id: None,
                 backend_node_id: Some(self.backend_node_id),
                 object_id: None,
             })
-            .and_then(|quad| {
+            .map(|quad| {
                 let raw_quad = quad.quads.first().unwrap();
-                let input_quad = ElementQuad::from_raw_points(&raw_quad);
+                let input_quad = ElementQuad::from_raw_points(raw_quad);
 
-                Ok((input_quad.bottom_right + input_quad.top_left) / 2.0)
-            }) {
-            Ok(e) => return Ok(e),
-            Err(_) => {
-                let mut p = Point { x: 0.0, y: 0.0 };
-
-                p = util::Wait::with_timeout(Duration::from_secs(20)).until(|| {
-                    let r = self
-                        .call_js_fn(
-                            r#"
+                (input_quad.bottom_right + input_quad.top_left) / 2.0
+            })
+        {
+            return Ok(e);
+        }
+        // let mut p = Point { x: 0.0, y: 0.0 }; FIX FOR CLIPPY `value assigned to `p` is never read`
+        let p = util::Wait::with_timeout(Duration::from_secs(20)).until(|| {
+            let r = self
+                .call_js_fn(
+                    r#"
                     function() {
                         let rect = this.getBoundingClientRect();
 
@@ -514,28 +530,26 @@ impl<'a> Element<'a> {
                         return this.getBoundingClientRect();
                     }
                     "#,
-                            vec![],
-                            false,
-                        )
-                        .unwrap();
+                    vec![],
+                    false,
+                )
+                .unwrap();
 
-                    let res = util::extract_midpoint(r);
+            let res = util::extract_midpoint(r);
 
-                    match res {
-                        Ok(v) => {
-                            if v.x != 0.0 {
-                                Some(v)
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
+            match res {
+                Ok(v) => {
+                    if v.x == 0.0 {
+                        None
+                    } else {
+                        Some(v)
                     }
-                })?;
-
-                return Ok(p);
+                }
+                _ => None,
             }
-        }
+        })?;
+
+        Ok(p)
     }
 
     pub fn get_js_midpoint(&self) -> Result<Point> {

@@ -4,15 +4,15 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use anyhow::Result;
-use log::*;
+use anyhow::{anyhow, Result};
+use log::{debug, error, info, trace};
 
 use process::Process;
 pub use process::{LaunchOptions, LaunchOptionsBuilder, DEFAULT_ARGS};
 pub use tab::Tab;
 pub use transport::ConnectionClosed;
 use transport::Transport;
-use websocket::url::Url;
+use url::Url;
 use which::which;
 
 use crate::protocol::cdp::{types::Event, types::Method, Browser as B, Target, CSS, DOM};
@@ -56,7 +56,7 @@ pub mod transport;
 /// #
 /// use headless_chrome::Browser;
 /// let browser = Browser::default()?;
-/// let first_tab = browser.wait_for_initial_tab()?;
+/// let first_tab = browser.new_tab()?;
 /// assert_eq!("about:blank", first_tab.get_url());
 /// #
 /// # Ok(())
@@ -67,9 +67,10 @@ pub mod transport;
 /// - see /examples/print_to_pdf.rs for a working example
 ///
 ///
-/// While the Chrome DevTools Protocl (CDTP) does define some methods in a
+/// While the Chrome DevTools Protocol (CDTP) does define some methods in a
 /// ["Browser" domain](https://chromedevtools.github.io/devtools-protocol/tot/Browser)
 /// (such as for resizing the window in non-headless mode), we currently don't implement those.
+#[derive(Clone)]
 pub struct Browser {
     inner: Arc<BrowserInner>,
 }
@@ -100,23 +101,22 @@ impl Browser {
         Self::create_browser(Some(process), transport, idle_browser_timeout)
     }
 
-    /// Calls [`new`] with options to launch a headless browser using whatever Chrome / Chromium
+    /// Calls [`Browser::new`] with options to launch a headless browser using whatever Chrome / Chromium
     /// binary can be found on the system.
     pub fn default() -> Result<Self> {
         let launch_options = LaunchOptions::default_builder()
-            .path(Some(default_executable().unwrap()))
-            .build()
-            .unwrap();
-        Ok(Self::new(launch_options).unwrap())
+            .path(Some(default_executable().map_err(|e| anyhow!(e))?))
+            .build()?;
+        Self::new(launch_options)
     }
 
-    /// Allows you to drive an externally-launched Chrome process instead of launch one via [`new`].
+    /// Allows you to drive an externally-launched Chrome process instead of launch one via [`Browser::new`].
     /// If the browser is idle for 30 seconds, the connection will be dropped.
     pub fn connect(debug_ws_url: String) -> Result<Self> {
         Self::connect_with_timeout(debug_ws_url, Duration::from_secs(30))
     }
 
-    /// Allows you to drive an externally-launched Chrome process instead of launch one via [`new`].
+    /// Allows you to drive an externally-launched Chrome process instead of launch one via [`Browser::new`].
     /// If the browser is idle for `idle_browser_timeout`, the connection will be dropped.
     pub fn connect_with_timeout(
         debug_ws_url: String,
@@ -162,20 +162,15 @@ impl Browser {
         trace!("Calling set discover");
         browser.call_method(SetDiscoverTargets { discover: true })?;
 
-        let tab = browser.wait_for_initial_tab()?;
+        let tab = browser.new_tab()?;
 
         tab.call_method(DOM::Enable(None))?;
         tab.call_method(CSS::Enable(None))?;
-
         Ok(browser)
     }
 
     pub fn get_process_id(&self) -> Option<u32> {
-        if let Some(process) = &self.inner.process {
-            Some(process.get_id())
-        } else {
-            None
-        }
+        self.inner.process.as_ref().map(process::Process::get_id)
     }
 
     /// The tabs are behind an `Arc` and `Mutex` because they're accessible from multiple threads
@@ -184,15 +179,21 @@ impl Browser {
         &self.inner.tabs
     }
 
+    // THIS NO LONGER SEEMS TRUE |
+    //                           v
     /// Chrome always launches with at least one tab. The reason we have to 'wait' is because information
     /// about that tab isn't available *immediately* after starting the process. Tabs are behind `Arc`s
     /// because they each have their own thread which handles events and method responses directed to them.
     ///
     /// Wait timeout: 10 secs
+    #[deprecated(since = "1.0.4", note = "Use new_tab() instead.")]
     pub fn wait_for_initial_tab(&self) -> Result<Arc<Tab>> {
-        util::Wait::with_timeout(Duration::from_secs(10))
-            .until(|| self.inner.tabs.lock().unwrap().first().map(|tab| Arc::clone(tab)))
-            .map_err(Into::into)
+        match util::Wait::with_timeout(Duration::from_secs(10))
+            .until(|| self.inner.tabs.lock().unwrap().first().map(Arc::clone))
+        {
+            Ok(tab) => Ok(tab),
+            Err(_) => self.new_tab(),
+        }
     }
 
     /// Create a new tab and return a handle to it.
@@ -205,7 +206,7 @@ impl Browser {
     /// #
     /// # use headless_chrome::Browser;
     /// # let browser = Browser::default()?;
-    /// let first_tab = browser.wait_for_initial_tab()?;
+    /// let first_tab = browser.new_tab()?;
     /// let new_tab = browser.new_tab()?;
     /// let num_tabs = browser.get_tabs().lock().unwrap().len();
     /// assert_eq!(2, num_tabs);
@@ -374,9 +375,11 @@ impl Browser {
                                 }
                             }
                             _ => {
-                                let mut raw_event = format!("{:?}", event);
-                                raw_event.truncate(50);
-                                trace!("Unhandled event: {}", raw_event);
+                                let raw_event = format!("{event:?}");
+                                trace!(
+                                    "Unhandled event: {}",
+                                    raw_event.chars().take(50).collect::<String>()
+                                );
                             }
                         }
                     }
@@ -442,6 +445,7 @@ pub fn default_executable() -> Result<std::path::PathBuf, String> {
         "chrome",
         "chrome-browser",
         "msedge",
+        "microsoft-edge",
     ] {
         if let Ok(path) = which(app) {
             return Ok(path);
@@ -488,12 +492,15 @@ pub fn default_executable() -> Result<std::path::PathBuf, String> {
     Err("Could not auto detect a chrome executable".to_string())
 }
 
-
 #[cfg(test)]
 mod test {
     use super::Browser;
 
-    fn is_sync<T>() where T: Sync {}
+    fn is_sync<T>()
+    where
+        T: Sync,
+    {
+    }
 
     #[test]
     fn test_if_browser_is_sync() {

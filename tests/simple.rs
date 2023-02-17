@@ -6,15 +6,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use headless_chrome::protocol::cdp::Browser::WindowState;
-use headless_chrome::protocol::cdp::DOM::RGBA;
 use headless_chrome::protocol::cdp::Fetch::events::RequestPausedEvent;
 use headless_chrome::protocol::cdp::Fetch::{
     FulfillRequest, HeaderEntry, RequestPattern, RequestStage,
 };
-use headless_chrome::protocol::cdp::Network::{Cookie, CookieParam, InterceptionStage};
+use headless_chrome::protocol::cdp::Network::{Cookie, CookieParam};
 use headless_chrome::protocol::cdp::Page::CaptureScreenshotFormatOption;
 use headless_chrome::protocol::cdp::Runtime::{RemoteObjectSubtype, RemoteObjectType};
-use headless_chrome::types::{RemoteError, Bounds};
+use headless_chrome::protocol::cdp::DOM::RGBA;
+use headless_chrome::types::{Bounds, RemoteError};
 use headless_chrome::LaunchOptionsBuilder;
 use log::*;
 use rand::prelude::*;
@@ -51,7 +51,7 @@ fn browser() -> Browser {
 
 fn dumb_client(server: &server::Server) -> (Browser, Arc<Tab>) {
     let browser = browser();
-    let tab = browser.wait_for_initial_tab().unwrap();
+    let tab = browser.new_tab().unwrap();
     tab.navigate_to(&format!("http://127.0.0.1:{}", server.port()))
         .unwrap();
     (browser, tab)
@@ -71,7 +71,7 @@ fn simple() -> Result<()> {
 fn bounds_changed() -> Result<(), anyhow::Error> {
     logging::enable_logging();
     let browser = browser();
-    let tab = browser.wait_for_initial_tab().unwrap();
+    let tab = browser.new_tab().unwrap();
 
     // New browser windows start in normal (windowed) state
     let bounds = tab.get_bounds()?;
@@ -110,7 +110,7 @@ fn bounds_changed() -> Result<(), anyhow::Error> {
 fn bounds_unchanged() -> Result<(), anyhow::Error> {
     logging::enable_logging();
     let browser = browser();
-    let tab = browser.wait_for_initial_tab().unwrap();
+    let tab = browser.new_tab().unwrap();
     let bounds = tab.get_bounds()?;
 
     // Minimizing a window does *not* change it's bounds
@@ -150,7 +150,7 @@ fn actions_on_tab_wont_hang_after_browser_drops() -> Result<()> {
         let (_, browser, tab) = dumb_server(include_str!("simple.html"));
         std::thread::spawn(move || {
             let mut rng = rand::thread_rng();
-            let millis: u64 = rng.gen_range(0, 5000);
+            let millis: u64 = rng.gen_range(0..5000);
             std::thread::sleep(std::time::Duration::from_millis(millis));
             trace!("dropping browser");
             drop(browser);
@@ -180,10 +180,46 @@ fn form_interaction() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn send_character() -> Result<()> {
+    logging::enable_logging();
+    let (_, browser, tab) = dumb_server(include_str!("form.html"));
+    tab.find_element("input#target")?.click()?;
+    tab.send_character("mothership")?;
+    tab.find_element("button")?.click()?;
+    let d = tab.wait_for_element("div#protocol")?.get_description()?;
+    assert!(d
+        .find(|n| n.node_value == "Missiles launched against mothership")
+        .is_some());
+
+    Ok(())
+}
+
+#[test]
+fn tab_get_content() -> Result<()> {
+    logging::enable_logging();
+    let (_, browser, tab) = dumb_server(include_str!("simple.html"));
+    let html = tab.get_content()?;
+    // The html returned depends on how the browser formatted it. The HTML is always correct, but
+    // some of the newlines or tabs might be missing.
+    assert!(html.replace('\n', "") == include_str!("simple.html").replace('\n', ""));
+    Ok(())
+}
+
+#[test]
+fn element_get_content() -> Result<()> {
+    logging::enable_logging();
+    let (_, browser, tab) = dumb_server(include_str!("simple.html"));
+    let elem = tab.find_element("div#within")?;
+    let html = elem.get_content()?;
+    assert!(html == r#"<div id="within"></div>"#);
+    Ok(())
+}
+
 fn decode_png(i: &[u8]) -> Result<Vec<u8>> {
-    let decoder = png::Decoder::new(&i[..]);
-    let (info, mut reader) = decoder.read_info()?;
-    let mut buf = vec![0; info.buffer_size()];
+    let decoder = png::Decoder::new(i);
+    let mut reader = decoder.read_info()?;
+    let mut buf = vec![0; reader.output_buffer_size()];
     reader.next_frame(&mut buf)?;
     Ok(buf)
 }
@@ -211,7 +247,7 @@ fn set_background_color() -> Result<()> {
         b: 0,
         a: Some(1.),
     })?;
-    let png_data = tab.capture_screenshot(CaptureScreenshotFormatOption::Png, None, None,true)?;
+    let png_data = tab.capture_screenshot(CaptureScreenshotFormatOption::Png, None, None, true)?;
     let buf = decode_png(&png_data[..])?;
     assert!(sum_of_errors(&buf[0..4], &[0xff, 0x00, 0x00, 0xff]) < 5);
     Ok(())
@@ -224,12 +260,11 @@ fn set_transparent_background_color() -> Result<()> {
     tab.wait_for_element("body")?;
     // Check that the top-left pixel on the page has the background color set in transparent.html
     tab.set_transparent_background_color()?;
-    let png_data = tab.capture_screenshot(CaptureScreenshotFormatOption::Png, None,None, true)?;
+    let png_data = tab.capture_screenshot(CaptureScreenshotFormatOption::Png, None, None, true)?;
     let buf = decode_png(&png_data[..])?;
     assert!(sum_of_errors(&buf[0..4], &[0x00, 0x00, 0x00, 0x00]) < 5);
     Ok(())
 }
-
 
 #[test]
 fn capture_screenshot_png() -> Result<()> {
@@ -237,8 +272,7 @@ fn capture_screenshot_png() -> Result<()> {
     let (_, browser, tab) = dumb_server(include_str!("simple.html"));
     tab.wait_for_element("div#foobar")?;
     // Check that the top-left pixel on the page has the background color set in simple.html
-    let png_data =
-        tab.capture_screenshot(CaptureScreenshotFormatOption::Png, None, None, true)?;
+    let png_data = tab.capture_screenshot(CaptureScreenshotFormatOption::Png, None, None, true)?;
     let buf = decode_png(&png_data[..])?;
     assert!(sum_of_errors(&buf[0..4], &[0x11, 0x22, 0x33, 0xff]) < 5);
     Ok(())
@@ -294,7 +328,7 @@ fn test_print_file_to_pdf() -> Result<()> {
     logging::enable_logging();
     let (_, browser, tab) = dumb_server(include_str!("./pdfassets/index.html"));
     let local_pdf = tab.wait_until_navigated()?.print_to_pdf(None)?;
-    assert_eq!(true, local_pdf.len() > 1000); // an arbitrary size
+    assert!(local_pdf.len() > 1000); // an arbitrary size
     assert!(local_pdf.starts_with(b"%PDF"));
     Ok(())
 }
@@ -365,7 +399,7 @@ fn reload() -> Result<()> {
         let response = tiny_http::Response::new(
             200.into(),
             vec![tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/html"[..]).unwrap()],
-            std::io::Cursor::new(format!(r#"<div id="counter">{}</div>"#, counter)),
+            std::io::Cursor::new(format!(r#"<div id="counter">{counter}</div>"#)),
             None,
             None,
         );
@@ -607,7 +641,7 @@ fn set_request_interception() -> Result<()> {
 fn authentication() -> Result<()> {
     logging::enable_logging();
     let browser = Browser::default()?;
-    let tab = browser.wait_for_initial_tab()?;
+    let tab = browser.new_tab()?;
     tab.authenticate(Some("login".to_string()), Some("password".to_string()))?;
     tab.enable_fetch(None, Some(true))?;
     tab.navigate_to("http://httpbin.org/basic-auth/login/password")?;
@@ -625,19 +659,39 @@ fn response_handler() -> Result<()> {
 
     let browser = Browser::default()?;
 
-    let tab = browser.wait_for_initial_tab().unwrap();
+    let tab = browser.new_tab().unwrap();
 
     let responses = Arc::new(Mutex::new(Vec::new()));
 
     let responses2 = responses.clone();
-    tab.enable_response_handling(Box::new(move |response, fetch_body| {
-        // NOTE: you can only fetch the body after it's been downloaded, which might be some time
-        // after the initial 'response' (with status code, headers, etc.) has come back. hence this
-        // sleep:
-        sleep(Duration::from_millis(500));
-        let body = fetch_body().unwrap();
-        responses2.lock().unwrap().push((response, body));
-    }))?;
+    let responses3 = responses.clone();
+    assert!(tab
+        .register_response_handling(
+            "test1",
+            Box::new(move |response, fetch_body| {
+                // NOTE: you can only fetch the body after it's been downloaded, which might be some time
+                // after the initial 'response' (with status code, headers, etc.) has come back. hence this
+                // sleep:
+                sleep(Duration::from_millis(500));
+                let body = fetch_body().unwrap();
+                responses2.lock().unwrap().push((response, body));
+            })
+        )?
+        .is_none());
+
+    assert!(tab
+        .register_response_handling(
+            "test2",
+            Box::new(move |response, fetch_body| {
+                // NOTE: you can only fetch the body after it's been downloaded, which might be some time
+                // after the initial 'response' (with status code, headers, etc.) has come back. hence this
+                // sleep:
+                sleep(Duration::from_millis(500));
+                let body = fetch_body().unwrap();
+                responses3.lock().unwrap().push((response, body));
+            })
+        )?
+        .is_none());
 
     tab.navigate_to(&format!("http://127.0.0.1:{}", server.port()))
         .unwrap();
@@ -645,9 +699,51 @@ fn response_handler() -> Result<()> {
     tab.wait_until_navigated()?;
 
     let final_responses: Vec<_> = responses.lock().unwrap().clone();
-    assert_eq!(final_responses.len(), 3);
+    assert_eq!(final_responses.len(), 3 * 2);
     assert_eq!(final_responses[0].0.response.mime_type, "text/html");
     assert!(final_responses[0].1.body.contains("Click me"));
+
+    Ok(())
+}
+
+#[test]
+fn loading_failed_handler() -> Result<()> {
+    logging::enable_logging();
+    let server = server::Server::with_dumb_html(include_str!(
+        "coverage_fixtures/basic_page_with_loading_failed_element.html"
+    ));
+    let browser = Browser::default()?;
+
+    let tab = browser.new_tab().unwrap();
+
+    let failed_event = Arc::new(Mutex::new(Vec::new()));
+
+    let failed_event_clone = failed_event.clone();
+    assert!(tab
+        .register_loading_failed_handling(
+            "test1",
+            Box::new(move |response, loading_failed| {
+                failed_event_clone
+                    .lock()
+                    .unwrap()
+                    .push((response, loading_failed))
+            })
+        )?
+        .is_none());
+
+    tab.navigate_to(&format!("http://127.0.0.1:{}", server.port()))
+        .unwrap();
+
+    tab.wait_until_navigated()?;
+
+    let final_failed_event: Vec<_> = failed_event.lock().unwrap().clone();
+    assert_eq!(final_failed_event.len(), 1);
+    assert_eq!(
+        final_failed_event[0].0.response.url,
+        "http://httpbin.org/status/404"
+    );
+    assert_eq!(final_failed_event[0].0.response.status, 404);
+    assert_eq!(final_failed_event[0].1.error_text, "net::ERR_ABORTED");
 
     Ok(())
 }
@@ -675,7 +771,7 @@ fn get_script_source() -> Result<()> {
     let server = server::file_server("tests/coverage_fixtures");
     let browser = Browser::default()?;
 
-    let tab: Arc<Tab> = browser.wait_for_initial_tab()?;
+    let tab: Arc<Tab> = browser.new_tab()?;
 
     tab.enable_profiler()?;
     tab.start_js_coverage()?;
@@ -816,7 +912,7 @@ fn close_tabs() -> Result<()> {
 
     let closed = new_tab1.close(true)?;
 
-    assert_eq!(closed, true);
+    assert!(closed);
 
     wait.until(|| wait_tabs(2))?;
     check_tabs(2);
@@ -882,7 +978,7 @@ fn get_css_styles() -> Result<()> {
         })
         .collect::<Vec<&str>>();
 
-    assert!(v.len() > 0);
+    assert!(!v.is_empty());
 
     assert_eq!(["rgb(255, 255, 0)", "absolute", "5px"], v.as_slice());
 

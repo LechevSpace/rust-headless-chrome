@@ -7,13 +7,16 @@ use std::{
     time::Duration,
 };
 
+#[cfg(test)]
+use std::cell::RefCell;
+
 use anyhow::{anyhow, Result};
 use log::*;
 use rand::seq::SliceRandom;
 use rand::thread_rng;
 use regex::Regex;
 use thiserror::Error;
-use websocket::url::Url;
+use url::Url;
 #[cfg(windows)]
 use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
 
@@ -24,6 +27,15 @@ use crate::util;
 #[cfg(feature = "fetch")]
 use super::fetcher::{Fetcher, FetcherOptions};
 use std::collections::HashMap;
+
+#[cfg(test)]
+struct ForTesting;
+#[cfg(test)]
+impl ForTesting {
+    thread_local! {
+        static USER_DATA_DIR: RefCell<Option<String>> = RefCell::new(None);
+    }
+}
 
 pub struct Process {
     child_process: TemporaryProcess,
@@ -49,12 +61,17 @@ pub(crate) fn get_chrome_path_from_registry() -> Option<std::path::PathBuf> {
         .ok()
 }
 
-struct TemporaryProcess(Child);
+struct TemporaryProcess(Child, Option<tempfile::TempDir>);
 
 impl Drop for TemporaryProcess {
     fn drop(&mut self) {
         info!("Killing Chrome. PID: {}", self.0.id());
         self.0.kill().and_then(|_| self.0.wait()).ok();
+        if let Some(dir) = self.1.take() {
+            if let Err(e) = dir.close() {
+                warn!("Failed to close temporary directory: {}", e);
+            }
+        };
     }
 }
 
@@ -79,7 +96,7 @@ pub struct LaunchOptions<'a> {
     pub port: Option<u16>,
     /// Determines whether SSL certificates should be verified.
     /// This is unsafe and can lead to MiTM attacks. Make sure you understand the risks
-    /// See https://www.owasp.org/index.php/Man-in-the-middle_attack
+    /// See <https://www.owasp.org/index.php/Man-in-the-middle_attack>
     #[builder(default = "true")]
     pub ignore_certificate_errors: bool,
 
@@ -101,12 +118,12 @@ pub struct LaunchOptions<'a> {
     /// CRX files cannot be used directly and must be first extracted.
     ///
     /// Note that Chrome does not support loading extensions in headless-mode.
-    /// See https://bugs.chromium.org/p/chromium/issues/detail?id=706008#c5
+    /// See <https://bugs.chromium.org/p/chromium/issues/detail?id=706008#c5>
     #[builder(default)]
     pub extensions: Vec<&'a OsStr>,
 
     /// Additional arguments to pass to the browser instance. The list of Chromium
-    /// flags can be found: http://peter.sh/experiments/chromium-command-line-switches/.
+    /// flags can be found: <http://peter.sh/experiments/chromium-command-line-switches/>.
     #[builder(default)]
     pub args: Vec<&'a OsStr>,
 
@@ -131,6 +148,10 @@ pub struct LaunchOptions<'a> {
     /// Passes value through to std::process::Command::envs.
     #[builder(default = "None")]
     pub process_envs: Option<HashMap<String, String>>,
+
+    /// Setup the proxy server for headless chrome instance
+    #[builder(default = "None")]
+    pub proxy_server: Option<&'a str>,
 }
 
 impl<'a> Default for LaunchOptions<'a> {
@@ -150,6 +171,7 @@ impl<'a> Default for LaunchOptions<'a> {
             fetcher_options: Default::default(),
             args: Vec::new(),
             disable_default_args: false,
+            proxy_server: None,
         }
     }
 }
@@ -161,7 +183,7 @@ impl<'a> LaunchOptions<'a> {
 }
 
 /// These are passed to the Chrome binary by default.
-/// Via https://github.com/GoogleChrome/puppeteer/blob/master/lib/Launcher.js#L38
+/// Via <https://github.com/GoogleChrome/puppeteer/blob/master/lib/Launcher.js#L38>
 pub static DEFAULT_ARGS: [&str; 23] = [
     "--disable-background-networking",
     "--enable-features=NetworkService,NetworkServiceInProcess",
@@ -252,27 +274,36 @@ impl Process {
         } else {
             get_available_port().ok_or(ChromeLaunchError::NoAvailablePorts {})?
         };
-        let port_option = format!("--remote-debugging-port={}", debug_port);
+        let port_option = format!("--remote-debugging-port={debug_port}");
 
         let window_size_option = if let Some((width, height)) = launch_options.window_size {
-            format!("--window-size={},{}", width, height)
+            format!("--window-size={width},{height}")
         } else {
-            String::from("")
+            String::new()
         };
+
+        let mut temp_user_data_dir = None;
 
         // User data directory
         let user_data_dir = if let Some(dir) = &launch_options.user_data_dir {
-            dir.to_owned()
+            dir.clone()
         } else {
             // picking random data dir so that each a new browser instance is launched
             // (see man google-chrome)
-            ::tempfile::Builder::new()
+            let dir = ::tempfile::Builder::new()
                 .prefix("rust-headless-chrome-profile")
-                .tempdir()?
-                .path()
-                .to_path_buf()
+                .tempdir()?;
+
+            let buf = dir.path().to_path_buf();
+            temp_user_data_dir = Some(dir);
+            buf
         };
         let data_dir_option = format!("--user-data-dir={}", &user_data_dir.to_str().unwrap());
+
+        #[cfg(test)]
+        ForTesting::USER_DATA_DIR.with(|dir| {
+            *dir.borrow_mut() = user_data_dir.to_str().map(std::borrow::ToOwned::to_owned);
+        });
 
         trace!("Chrome will have profile: {}", data_dir_option);
 
@@ -288,7 +319,7 @@ impl Process {
         ];
 
         if !launch_options.disable_default_args {
-            args.extend(&DEFAULT_ARGS);
+            args.extend(DEFAULT_ARGS);
         }
 
         if !launch_options.args.is_empty() {
@@ -301,19 +332,29 @@ impl Process {
         }
 
         if !window_size_option.is_empty() {
-            args.extend(&[window_size_option.as_str()]);
+            args.extend([window_size_option.as_str()]);
         }
 
         if launch_options.headless {
-            args.extend(&["--headless"]);
+            args.extend(["--headless"]);
         }
 
         if launch_options.ignore_certificate_errors {
-            args.extend(&["--ignore-certificate-errors"])
+            args.extend(["--ignore-certificate-errors"]);
+        }
+
+        let proxy_server_option = if let Some(proxy_server) = launch_options.proxy_server {
+            format!("--proxy-server={proxy_server}")
+        } else {
+            String::new()
+        };
+
+        if !proxy_server_option.is_empty() {
+            args.extend([proxy_server_option.as_str()]);
         }
 
         if !launch_options.sandbox {
-            args.extend(&["--no-sandbox", "--disable-setuid-sandbox"]);
+            args.extend(["--no-sandbox", "--disable-setuid-sandbox"]);
         }
 
         let extension_args: Vec<String> = launch_options
@@ -331,18 +372,15 @@ impl Process {
 
         info!("Launching Chrome binary at {:?}", &path);
         trace!("with CLI arguments: {:?}", args);
-        let mut command = Command::new(&path);
+        let mut command = Command::new(path);
 
         if let Some(process_envs) = launch_options.process_envs.clone() {
             command.envs(process_envs);
         }
 
         let process = TemporaryProcess(
-            command
-                .args(&args)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?,
+            command.args(&args).stderr(Stdio::piped()).spawn()?,
+            temp_user_data_dir,
         );
         Ok(process)
     }
@@ -351,9 +389,9 @@ impl Process {
     where
         R: Read,
     {
-        let port_taken_re = Regex::new(r"ERROR.*bind\(\)").unwrap();
+        let port_taken_re = Regex::new(r"ERROR.*bind\(\)")?;
 
-        let re = Regex::new(r"listening on (.*/devtools/browser/.*)$").unwrap();
+        let re = Regex::new(r"listening on (.*/devtools/browser/.*)$")?;
 
         let extract = |text: &str| -> Option<String> {
             let caps = re.captures(text);
@@ -379,15 +417,9 @@ impl Process {
 
     fn ws_url_from_output(child_process: &mut Child) -> Result<Url> {
         let chrome_output_result = util::Wait::with_timeout(Duration::from_secs(30)).until(|| {
-            let my_stderr = BufReader::new(child_process.stderr.as_mut().unwrap());
+            let my_stderr = BufReader::new(child_process.stderr.as_mut()?);
             match Self::ws_url_from_reader(my_stderr) {
-                Ok(output_option) => {
-                    if let Some(output) = output_option {
-                        Some(Ok(output))
-                    } else {
-                        None
-                    }
-                }
+                Ok(output_option) => output_option.map(Ok),
                 Err(err) => Some(Err(err)),
             }
         });
@@ -407,7 +439,7 @@ impl Process {
 fn get_available_port() -> Option<u16> {
     let mut ports: Vec<u16> = (8000..9000).collect();
     ports.shuffle(&mut thread_rng());
-    ports.iter().find(|port| port_is_available(**port)).cloned()
+    ports.iter().find(|port| port_is_available(**port)).copied()
 }
 
 fn port_is_available(port: u16) -> bool {
@@ -504,7 +536,7 @@ mod tests {
 
         let reader = BufReader::new(lines.as_bytes());
         let ws_url_result = Process::ws_url_from_reader(reader);
-        assert_eq!(true, ws_url_result.is_ok());
+        assert!(ws_url_result.is_ok());
     }
 
     #[cfg(target_os = "linux")]
@@ -512,11 +544,8 @@ mod tests {
         use std::fs::File;
         use std::io::prelude::*;
         let current_pid = std::process::id();
-        let mut current_process_children_file = File::open(format!(
-            "/proc/{}/task/{}/children",
-            current_pid, current_pid
-        ))
-        .unwrap();
+        let mut current_process_children_file =
+            File::open(format!("/proc/{current_pid}/task/{current_pid}/children")).unwrap();
         let mut child_pids = String::new();
         current_process_children_file
             .read_to_string(&mut child_pids)
@@ -562,7 +591,7 @@ mod tests {
                 )
                 .unwrap();
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                chrome.debug_ws_url.clone()
+                chrome.debug_ws_url
             });
             handles.push(handle);
         }
@@ -588,6 +617,31 @@ mod tests {
             )
             .unwrap();
             handles.push(chrome);
+        }
+    }
+
+    #[test]
+    fn test_temporary_user_data_dir_is_removed_automatically() {
+        setup();
+
+        let options = LaunchOptions::default_builder().build().unwrap();
+
+        // Ensure we did not pass an explicit user_data_dir
+        let temp_dir = options.user_data_dir.clone();
+        assert_eq!(None, temp_dir);
+
+        let user_data_dir = {
+            let _chrome = &mut super::Process::new(options).unwrap();
+
+            ForTesting::USER_DATA_DIR.with(|dir| dir.borrow_mut().take())
+        };
+
+        match user_data_dir {
+            Some(temp_path) => {
+                let user_data_dir_exists = std::path::Path::new(&temp_path).is_dir();
+                assert!(!user_data_dir_exists);
+            }
+            None => panic!("No user data dir was created"),
         }
     }
 }

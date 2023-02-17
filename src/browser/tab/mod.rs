@@ -10,7 +10,7 @@ use anyhow::{Error, Result};
 
 use thiserror::Error;
 
-use log::*;
+use log::{debug, error, info, trace, warn};
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -25,6 +25,8 @@ use crate::protocol::cdp::{
 };
 
 use Runtime::AddBinding;
+
+use base64::Engine;
 
 use Input::DispatchKeyEvent;
 
@@ -44,8 +46,8 @@ use Fetch::{
 };
 
 use Network::{
-    events::ResponseReceivedEventParams, Cookie, GetResponseBody, GetResponseBodyReturnObject,
-    SetExtraHTTPHeaders, SetUserAgentOverride,
+    events::LoadingFailedEventParams, events::ResponseReceivedEventParams, Cookie, GetResponseBody,
+    GetResponseBodyReturnObject, SetExtraHTTPHeaders, SetUserAgentOverride,
 };
 
 use crate::util;
@@ -75,6 +77,15 @@ pub type ResponseHandler = Box<
             GetResponseBodyReturnObject,
             Error,
         >,
+    ) + Send
+    + Sync,
+>;
+
+#[rustfmt::skip]
+pub type LoadingFailedHandler = Box<
+    dyn Fn(
+        ResponseReceivedEventParams,
+        LoadingFailedEventParams
     ) + Send
     + Sync,
 >;
@@ -111,7 +122,7 @@ pub trait EventListener<T> {
 
 impl<T, F: Fn(&T) + Send + Sync> EventListener<T> for F {
     fn on_event(&self, event: &T) {
-        self(&event);
+        self(event);
     }
 }
 
@@ -140,7 +151,8 @@ pub struct Tab {
     navigating: Arc<AtomicBool>,
     target_info: Arc<Mutex<TargetInfo>>,
     request_interceptor: Arc<Mutex<Arc<RequestIntercept>>>,
-    response_handler: Arc<Mutex<Option<ResponseHandler>>>,
+    response_handler: Arc<Mutex<HashMap<String, ResponseHandler>>>,
+    loading_failed_handler: Arc<Mutex<HashMap<String, LoadingFailedHandler>>>,
     auth_handler: Arc<Mutex<AuthChallengeResponse>>,
     default_timeout: Arc<RwLock<Duration>>,
     page_bindings: Arc<Mutex<FunctionBinding>>,
@@ -161,6 +173,10 @@ pub struct NavigationFailed {
 #[derive(Debug, Error)]
 #[error("No LocalStorage item was found")]
 pub struct NoLocalStorageItemFound {}
+
+#[derive(Debug, Error)]
+#[error("No UserAgent evaluated")]
+pub struct NoUserAgentEvaluated {}
 
 impl NoElementFound {
     pub fn map(error: Error) -> Error {
@@ -198,7 +214,7 @@ impl Tab {
         let target_info_mutex = Arc::new(Mutex::new(target_info));
 
         let tab = Self {
-            target_id: target_id,
+            target_id,
             transport,
             session_id,
             navigating: Arc::new(AtomicBool::new(false)),
@@ -207,7 +223,8 @@ impl Tab {
             request_interceptor: Arc::new(Mutex::new(Arc::new(
                 |_transport, _session_id, _interception| RequestPausedDecision::Continue(None),
             ))),
-            response_handler: Arc::new(Mutex::new(None)),
+            response_handler: Arc::new(Mutex::new(HashMap::new())),
+            loading_failed_handler: Arc::new(Mutex::new(HashMap::new())),
             auth_handler: Arc::new(Mutex::new(AuthChallengeResponse {
                 response: Fetch::AuthChallengeResponseResponse::Default,
                 username: None,
@@ -262,8 +279,8 @@ impl Tab {
     ) -> Result<()> {
         self.call_method(SetUserAgentOverride {
             user_agent: user_agent.to_string(),
-            accept_language: accept_language.and_then(|v| Some(v.to_string())),
-            platform: platform.and_then(|v| Some(v.to_string())),
+            accept_language: accept_language.map(std::string::ToString::to_string),
+            platform: platform.map(std::string::ToString::to_string),
             user_agent_metadata: None,
         })
         .map(|_| ())
@@ -277,6 +294,7 @@ impl Tab {
         let navigating = Arc::clone(&self.navigating);
         let interceptor_mutex = Arc::clone(&self.request_interceptor);
         let response_handler_mutex = self.response_handler.clone();
+        let loading_failed_handler_mutex = self.loading_failed_handler.clone();
         let auth_handler_mutex = self.auth_handler.clone();
         let session_id = self.session_id.clone();
         let listeners_mutex = Arc::clone(&self.event_listeners);
@@ -360,7 +378,7 @@ impl Tab {
 
                         let request_id = event.params.request_id;
                         let method = ContinueWithAuth {
-                            request_id: request_id,
+                            request_id,
                             auth_challenge_response,
                         };
                         let result = transport.call_method_on_target(session_id.clone(), method);
@@ -376,25 +394,46 @@ impl Tab {
                             .insert(request_id, ev.params);
                     }
                     Event::NetworkLoadingFinished(ev) => {
-                        if let Some(handler) = response_handler_mutex.lock().unwrap().as_ref() {
-                            let request_id = ev.params.request_id.clone();
-                            let retrieve_body = || {
-                                let method = GetResponseBody {
-                                    request_id: request_id.clone(),
+                        response_handler_mutex.lock().unwrap().iter().for_each(
+                            |(_name, handler)| {
+                                let request_id = ev.params.request_id.clone();
+                                let retrieve_body = || {
+                                    let method = GetResponseBody {
+                                        request_id: request_id.clone(),
+                                    };
+                                    transport.call_method_on_target(session_id.clone(), method)
                                 };
-                                transport.call_method_on_target(session_id.clone(), method)
-                            };
-
-                            match received_event_params.lock().unwrap().get(&request_id) {
-                                Some(params) => handler(params.to_owned(), &retrieve_body),
-                                _ => warn!("Request id does not exist"),
-                            }
-                        }
+                                if let Some(params) =
+                                    received_event_params.lock().unwrap().get(&request_id)
+                                {
+                                    handler(params.clone(), &retrieve_body);
+                                } else {
+                                    warn!("Request id does not exist");
+                                }
+                            },
+                        );
                     }
+                    Event::NetworkLoadingFailed(ev) => loading_failed_handler_mutex
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .for_each(|(_name, handler)| {
+                            let request_id = ev.params.request_id.clone();
+
+                            if let Some(params) =
+                                received_event_params.lock().unwrap().get(&request_id)
+                            {
+                                handler(params.clone(), ev.params.clone());
+                            } else {
+                                warn!("Request id does not exist");
+                            }
+                        }),
                     _ => {
-                        let mut raw_event = format!("{:?}", event);
-                        raw_event.truncate(50);
-                        trace!("Unhandled event: {}", raw_event);
+                        let raw_event = format!("{event:?}");
+                        trace!(
+                            "Unhandled event: {}",
+                            raw_event.chars().take(50).collect::<String>()
+                        );
                     }
                 }
             }
@@ -461,9 +500,8 @@ impl Tab {
         let result = self
             .transport
             .call_method_on_target(self.session_id.clone(), method);
-        let mut result_string = format!("{:?}", result);
-        result_string.truncate(70);
-        trace!("Got result: {:?}", result_string);
+        let result_string = format!("{result:?}");
+        trace!("Got result: {:?}", result_string.chars().take(70));
         result
     }
 
@@ -485,7 +523,7 @@ impl Tab {
 
     // Pulls focus to this tab
     pub fn bring_to_front(&self) -> Result<Page::BringToFrontReturnObject> {
-        Ok(self.call_method(Page::BringToFront(None))?)
+        self.call_method(Page::BringToFront(None))
     }
 
     pub fn navigate_to(&self, url: &str) -> Result<&Self> {
@@ -517,7 +555,7 @@ impl Tab {
     /// # fn main() -> Result<()> {
     /// # use headless_chrome::Browser;
     /// # let browser = Browser::default()?;
-    /// let tab = browser.wait_for_initial_tab()?;
+    /// let tab = browser.new_tab()?;
     /// tab.set_default_timeout(std::time::Duration::from_secs(5));
     /// #
     /// # Ok(())
@@ -527,7 +565,7 @@ impl Tab {
     pub fn set_default_timeout(&self, timeout: Duration) -> &Self {
         let mut current_timeout = self.default_timeout.write().unwrap();
         *current_timeout = timeout;
-        &self
+        self
     }
 
     /// Analogous to Puppeteer's ['slowMo' option](https://github.com/GoogleChrome/puppeteer/blob/v1.20.0/docs/api.md#puppeteerconnectoptions),
@@ -553,7 +591,7 @@ impl Tab {
     pub fn set_slow_motion_multiplier(&self, multiplier: f64) -> &Self {
         let mut slow_motion_multiplier = self.slow_motion_multiplier.write().unwrap();
         *slow_motion_multiplier = multiplier;
-        &self
+        self
     }
 
     fn optional_slow_motion_sleep(&self, millis: u64) {
@@ -630,7 +668,7 @@ impl Tab {
     /// use headless_chrome::Browser;
     ///
     /// let browser = Browser::default()?;
-    /// let initial_tab = browser.wait_for_initial_tab()?;
+    /// let initial_tab = browser.new_tab()?;
     ///
     /// let file_server = server::Server::with_dumb_html(include_str!("../../../tests/simple.html"));
     /// let element = initial_tab.navigate_to(&file_server.url())?
@@ -640,7 +678,7 @@ impl Tab {
     /// assert_eq!(attrs["id"], "foobar");
     /// #
     /// # Ok(())
-    /// # }
+    /// # }z
     /// ```
     pub fn find_element(&self, selector: &str) -> Result<Element<'_>> {
         let root_node_id = self.get_document()?.node_id;
@@ -669,7 +707,7 @@ impl Tab {
             if id == 0 {
                 Err(NoElementFound {}.into())
             } else {
-                Ok(Element::new(&self, id)?)
+                Ok(Element::new(self, id)?)
             }
         })
     }
@@ -687,7 +725,7 @@ impl Tab {
             .map_err(NoElementFound::map)?
             .node_id;
 
-        Element::new(&self, node_id)
+        Element::new(self, node_id)
     }
 
     pub fn run_query_selector_all_on_node(
@@ -705,7 +743,7 @@ impl Tab {
 
         node_ids
             .iter()
-            .map(|node_id| Element::new(&self, *node_id))
+            .map(|node_id| Element::new(self, *node_id))
             .collect()
     }
 
@@ -716,6 +754,21 @@ impl Tab {
                 pierce: Some(false),
             })?
             .root)
+    }
+
+    /// Get the full HTML contents of the page.
+    pub fn get_content(&self) -> Result<String> {
+        let func = "
+            (function () { 
+                let retVal = '';
+                if (document.doctype)
+                    retVal = new XMLSerializer().serializeToString(document.doctype);
+                if (document.documentElement)
+                    retVal += document.documentElement.outerHTML;
+                return retVal;
+            })();";
+        let html = self.evaluate(func, false)?.value.unwrap();
+        Ok(String::from(html.as_str().unwrap()))
     }
 
     pub fn find_elements(&self, selector: &str) -> Result<Vec<Element<'_>>> {
@@ -736,11 +789,13 @@ impl Tab {
 
         node_ids
             .into_iter()
-            .map(|node_id| Element::new(&self, node_id))
+            .map(|node_id| Element::new(self, node_id))
             .collect()
     }
 
     pub fn find_elements_by_xpath(&self, query: &str) -> Result<Vec<Element<'_>>> {
+        self.get_document()?;
+
         self.call_method(DOM::PerformSearch {
             query: query.to_string(),
             include_user_agent_shadow_dom: None,
@@ -778,7 +833,7 @@ impl Tab {
     pub fn type_str(&self, string_to_type: &str) -> Result<&Self> {
         for c in string_to_type.split("") {
             // split call above will have empty string at start and end which we won't type
-            if c == "" {
+            if c.is_empty() {
                 continue;
             }
             let definition = keys::get_key_definition(c);
@@ -794,12 +849,22 @@ impl Tab {
                     })?;
                 }
                 Err(_) => {
-                    self.call_method(Input::InsertText {
-                        text: c.to_string(),
-                    })?;
+                    self.send_character(c)?;
                 }
             }
         }
+        Ok(self)
+    }
+
+    /// Does the same as `type_str` but it only dispatches a `keypress` and `input` event.
+    /// It does not send a `keydown` or `keyup` event.
+    ///
+    /// What this means is that it is much faster.
+    /// It is especially useful when you have a lot of text as input.
+    pub fn send_character(&self, char_to_send: &str) -> Result<&Self> {
+        self.call_method(Input::InsertText {
+            text: char_to_send.to_string(),
+        })?;
         Ok(self)
     }
 
@@ -809,14 +874,14 @@ impl Tab {
 
         let text = definiton
             .text
-            .or_else(|| {
+            .or({
                 if definiton.key.len() == 1 {
                     Some(definiton.key)
                 } else {
                     None
                 }
             })
-            .and_then(|v| Some(v.to_string()));
+            .map(std::string::ToString::to_string);
 
         // See https://github.com/GoogleChrome/puppeteer/blob/62da2366c65b335751896afbb0206f23c61436f1/lib/Input.js#L52
         let key_down_event_type = if text.is_some() {
@@ -870,7 +935,7 @@ impl Tab {
     /// Moves the mouse to this point (dispatches a mouseMoved event)
     pub fn move_mouse_to_point(&self, point: Point) -> Result<&Self> {
         if point.x == 0.0 && point.y == 0.0 {
-            warn!("Midpoint of element shouldn't be 0,0. Something is probably wrong.")
+            warn!("Midpoint of element shouldn't be 0,0. Something is probably wrong.");
         }
 
         self.optional_slow_motion_sleep(100);
@@ -900,7 +965,7 @@ impl Tab {
     pub fn click_point(&self, point: Point) -> Result<&Self> {
         trace!("Clicking point: {:?}", point);
         if point.x == 0.0 && point.y == 0.0 {
-            warn!("Midpoint of element shouldn't be 0,0. Something is probably wrong.")
+            warn!("Midpoint of element shouldn't be 0,0. Something is probably wrong.");
         }
 
         self.move_mouse_to_point(point)?;
@@ -960,7 +1025,7 @@ impl Tab {
     /// #
     /// use headless_chrome::{protocol::page::ScreenshotFormat, Browser, LaunchOptions};
     /// let browser = Browser::new(LaunchOptions::default_builder().build().unwrap())?;
-    /// let tab = browser.wait_for_initial_tab()?;
+    /// let tab = browser.new_tab()?;
     /// let viewport = tab.navigate_to("https://en.wikipedia.org/wiki/WebKit")?
     ///     .wait_for_element("#mw-content-text > div > table.infobox.vevent")?
     ///     .get_box_model()?
@@ -986,13 +1051,15 @@ impl Tab {
                 capture_beyond_viewport: None,
             })?
             .data;
-        base64::decode(&data).map_err(Into::into)
+        base64::prelude::BASE64_STANDARD
+            .decode(data)
+            .map_err(Into::into)
     }
 
     pub fn print_to_pdf(&self, options: Option<PrintToPdfOptions>) -> Result<Vec<u8>> {
         if let Some(options) = options {
             let transfer_mode: Option<Page::PrintToPDFTransfer_modeOption> =
-                options.transfer_mode.and_then(|f| f.into());
+                options.transfer_mode.and_then(std::convert::Into::into);
             let data = self
                 .call_method(Page::PrintToPDF {
                     landscape: options.landscape,
@@ -1013,7 +1080,9 @@ impl Tab {
                     transfer_mode,
                 })?
                 .data;
-            base64::decode(&data).map_err(Into::into)
+            base64::prelude::BASE64_STANDARD
+                .decode(data)
+                .map_err(Into::into)
         } else {
             let data = self
                 .call_method(Page::PrintToPDF {
@@ -1021,7 +1090,9 @@ impl Tab {
                 })?
                 .data;
 
-            base64::decode(&data).map_err(Into::into)
+            base64::prelude::BASE64_STANDARD
+                .decode(data)
+                .map_err(Into::into)
         }
     }
 
@@ -1039,7 +1110,7 @@ impl Tab {
         self.call_method(Page::Reload {
             ignore_cache: Some(ignore_cache),
             script_to_evaluate_on_load: script_to_evaluate_on_load
-                .and_then(|s| Some(s.to_string())),
+                .map(std::string::ToString::to_string),
         })?;
         Ok(self)
     }
@@ -1054,7 +1125,7 @@ impl Tab {
     /// #
     /// use headless_chrome::{protocol::page::ScreenshotFormat, Browser, LaunchOptions};
     /// let browser = Browser::new(LaunchOptions::default_builder().build().unwrap())?;
-    /// let tab = browser.wait_for_initial_tab()?;
+    /// let tab = browser.new_tab()?;
     /// tab.set_transparent_background_color()?;
     ///
     /// #
@@ -1083,7 +1154,7 @@ impl Tab {
     /// #
     /// use headless_chrome::{protocol::page::ScreenshotFormat, Browser, LaunchOptions};
     /// let browser = Browser::new(LaunchOptions::default_builder().build().unwrap())?;
-    /// let tab = browser.wait_for_initial_tab()?;
+    /// let tab = browser.new_tab()?;
     /// tab.set_background_color( color: RGBA { r: 255, g: 0, b: 0, a: 1.,})?;
     ///
     /// #
@@ -1145,7 +1216,7 @@ impl Tab {
     /// FunctionRanges are reset after returning.
     ///
     /// The format of the data is a little unintuitive, see here for details:
-    /// https://chromedevtools.github.io/devtools-protocol/tot/Profiler#type-ScriptCoverage
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Profiler#type-ScriptCoverage>
     pub fn take_precise_js_coverage(&self) -> Result<Vec<Profiler::ScriptCoverage>> {
         let script_coverages = self
             .call_method(Profiler::TakePreciseCoverage(None))?
@@ -1160,7 +1231,7 @@ impl Tab {
         handle_auth_requests: Option<bool>,
     ) -> Result<&Self> {
         self.call_method(Fetch::Enable {
-            patterns: patterns.and_then(|v| Some(v.to_vec())),
+            patterns: patterns.map(Vec::from),
             handle_auth_requests,
         })?;
         Ok(self)
@@ -1199,7 +1270,7 @@ impl Tab {
         Ok(self)
     }
 
-    /// Lets you listen for responses, and gives you a way to get the response body too.
+    /// Lets you register a listener for responses, and gives you a way to get the response body too.
     ///
     /// Please note that the 'response' does not include the *body* of the response -- Chrome tells
     /// us about them seperately (because you might quickly get the status code and headers from a
@@ -1210,15 +1281,54 @@ impl Tab {
     /// argument to the response handler), although ideally it wouldn't be possible until Chrome has
     /// sent the `Network.loadingFinished` event.
     ///
-    /// Currently you can only have one handler registered, but ideally there would be no limit and
-    /// we'd give you a mechanism to deregister the handler too.
-    pub fn enable_response_handling(&self, handler: ResponseHandler) -> Result<()> {
+    /// Return a option for ResponseHander for existing handler with same name if existed.
+    pub fn register_response_handling<S: ToString>(
+        &self,
+        handler_name: S,
+        handler: ResponseHandler,
+    ) -> Result<Option<ResponseHandler>> {
         self.call_method(Network::Enable {
             max_total_buffer_size: None,
             max_resource_buffer_size: None,
             max_post_data_size: None,
         })?;
-        *(self.response_handler.lock().unwrap()) = Some(handler);
+        Ok(self
+            .response_handler
+            .lock()
+            .unwrap()
+            .insert(handler_name.to_string(), handler))
+    }
+
+    pub fn register_loading_failed_handling<S: ToString>(
+        &self,
+        handler_name: S,
+        handler: LoadingFailedHandler,
+    ) -> Result<Option<LoadingFailedHandler>> {
+        self.call_method(Network::Enable {
+            max_total_buffer_size: None,
+            max_resource_buffer_size: None,
+            max_post_data_size: None,
+        })?;
+        Ok(self
+            .loading_failed_handler
+            .lock()
+            .unwrap()
+            .insert(handler_name.to_string(), handler))
+    }
+
+    /// Deregister a reponse handler based on its name.
+    ///
+    /// Return a option for ResponseHandler for removed handler if existed.
+    pub fn deregister_response_handling(
+        &self,
+        handler_name: &str,
+    ) -> Result<Option<ResponseHandler>> {
+        Ok(self.response_handler.lock().unwrap().remove(handler_name))
+    }
+
+    /// Deregister all registered handlers.
+    pub fn deregister_response_handling_all(&self) -> Result<()> {
+        self.response_handler.lock().unwrap().clear();
         Ok(())
     }
 
@@ -1263,7 +1373,7 @@ impl Tab {
     ///
     /// Sends the entries collected so far to the client by means of the entryAdded notification.
     ///
-    /// See https://chromedevtools.github.io/devtools-protocol/tot/Log#method-enable
+    /// See <https://chromedevtools.github.io/devtools-protocol/tot/Log#method-enable>
     pub fn enable_log(&self) -> Result<&Self> {
         self.call_method(Log::Enable(None))?;
 
@@ -1274,7 +1384,7 @@ impl Tab {
     ///
     /// Prevents further log entries from being reported to the client
     ///
-    /// See https://chromedevtools.github.io/devtools-protocol/tot/Log#method-disable
+    /// See <https://chromedevtools.github.io/devtools-protocol/tot/Log#method-disable>
     pub fn disable_log(&self) -> Result<&Self> {
         self.call_method(Log::Disable(None))?;
 
@@ -1283,7 +1393,7 @@ impl Tab {
 
     /// Starts violation reporting
     ///
-    /// See https://chromedevtools.github.io/devtools-protocol/tot/Log#method-startViolationsReport
+    /// See <https://chromedevtools.github.io/devtools-protocol/tot/Log#method-startViolationsReport>
     pub fn start_violations_report(&self, config: Vec<ViolationSetting>) -> Result<&Self> {
         self.call_method(Log::StartViolationsReport { config })?;
         Ok(self)
@@ -1291,7 +1401,7 @@ impl Tab {
 
     /// Stop violation reporting
     ///
-    /// See https://chromedevtools.github.io/devtools-protocol/tot/Log#method-stopViolationsReport
+    /// See <https://chromedevtools.github.io/devtools-protocol/tot/Log#method-stopViolationsReport>
     pub fn stop_violations_report(&self) -> Result<&Self> {
         self.call_method(Log::StopViolationsReport(None))?;
         Ok(self)
@@ -1335,7 +1445,7 @@ impl Tab {
     /// # use headless_chrome::Browser;
     /// # use headless_chrome::protocol::Event;
     /// # let browser = Browser::default()?;
-    /// # let tab = browser.wait_for_initial_tab()?;
+    /// # let tab = browser.new_tab()?;
     /// tab.enable_log()?;
     /// tab.add_event_listener(Arc::new(move |event: &Event| {
     ///     match event {
@@ -1475,7 +1585,13 @@ impl Tab {
                 }
             })
             .collect();
-        self.delete_cookies(cookies.clone().into_iter().map(|c| c.into()).collect())?;
+        self.delete_cookies(
+            cookies
+                .clone()
+                .into_iter()
+                .map(std::convert::Into::into)
+                .collect(),
+        )?;
         self.call_method(SetCookies { cookies })?;
         Ok(())
     }
@@ -1512,7 +1628,7 @@ impl Tab {
     /// # fn main() -> Result<()> {
     /// #
     /// # let browser = Browser::default()?;
-    /// # let tab = browser.wait_for_initial_tab()?;
+    /// # let tab = browser.new_tab()?;
     /// tab.navigate_to("https://google.com")?;
     /// tab.wait_until_navigated()?;
     /// let title = tab.get_title()?;
@@ -1570,10 +1686,7 @@ impl Tab {
         let value = json!(item).to_string();
 
         self.evaluate(
-            &format!(
-                r#"localStorage.setItem("{}",JSON.stringify({}))"#,
-                item_name, value
-            ),
+            &format!(r#"localStorage.setItem("{item_name}",JSON.stringify({value}))"#),
             false,
         )?;
 
@@ -1584,16 +1697,16 @@ impl Tab {
     where
         T: DeserializeOwned,
     {
-        let object = self.evaluate(&format!(r#"localStorage.getItem("{}")"#, item_name), false)?;
+        let object = self.evaluate(&format!(r#"localStorage.getItem("{item_name}")"#), false)?;
 
         let json: Option<T> = object.value.and_then(|v| match v {
             serde_json::Value::String(ref s) => {
-                let result = serde_json::from_str(&s);
+                let result = serde_json::from_str(s);
 
-                if result.is_err() {
-                    Some(serde_json::from_value(v).unwrap())
+                if let Ok(r) = result {
+                    Some(r)
                 } else {
-                    Some(result.unwrap())
+                    Some(serde_json::from_value(v).unwrap())
                 }
             }
             _ => None,
@@ -1606,15 +1719,110 @@ impl Tab {
     }
 
     pub fn remove_storage(&self, item_name: &str) -> Result<()> {
-        self.evaluate(
-            &format!(r#"localStorage.removeItem("{}")"#, item_name),
-            false,
-        )?;
+        self.evaluate(&format!(r#"localStorage.removeItem("{item_name}")"#), false)?;
 
         Ok(())
     }
 
     pub fn stop_loading(&self) -> Result<bool> {
         self.call_method(Page::StopLoading(None)).map(|_| true)
+    }
+
+    fn bypass_user_agent(&self) -> Result<()> {
+        let object = self.evaluate("window.navigator.userAgent", true)?;
+
+        match object.value.map(|x| x.to_string()) {
+            Some(mut ua) => {
+                ua = ua.replace("HeadlessChrome/", "Chrome/");
+
+                let re = regex::Regex::new(r"\(([^)]+)\)")?;
+                ua = re.replace(&ua, "(Windows NT 10.0; Win64; x64)").to_string();
+
+                self.set_user_agent(&ua, None, None)?;
+                Ok(())
+            }
+            None => Err(NoUserAgentEvaluated {}.into()),
+        }
+    }
+
+    fn bypass_wedriver(&self) -> Result<()> {
+        self.call_method(Page::AddScriptToEvaluateOnNewDocument {
+            source: "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+                .to_string(),
+            world_name: None,
+            include_command_line_api: None,
+        })?;
+        Ok(())
+    }
+
+    fn bypass_chrome(&self) -> Result<()> {
+        self.call_method(Page::AddScriptToEvaluateOnNewDocument {
+            source: "window.chrome = { runtime: {} };".to_string(),
+            world_name: None,
+            include_command_line_api: None,
+        })?;
+        Ok(())
+    }
+
+    fn bypass_permissions(&self) -> Result<()> {
+        let r = "const originalQuery = window.navigator.permissions.query;
+        window.navigator.permissions.__proto__.query = parameters =>
+        parameters.name === 'notifications'
+            ? Promise.resolve({state: Notification.permission})
+            : originalQuery(parameters);";
+
+        self.call_method(Page::AddScriptToEvaluateOnNewDocument {
+            source: r.to_string(),
+            world_name: None,
+            include_command_line_api: None,
+        })?;
+        Ok(())
+    }
+
+    fn bypass_plugins(&self) -> Result<()> {
+        self.call_method(Page::AddScriptToEvaluateOnNewDocument {
+            source: "Object.defineProperty(navigator, 'plugins', { get: () => [
+            {filename:'internal-pdf-viewer'},
+            {filename:'adsfkjlkjhalkh'},
+            {filename:'internal-nacl-plugin'}
+          ], });"
+                .to_string(),
+            world_name: None,
+            include_command_line_api: None,
+        })?;
+        Ok(())
+    }
+
+    fn bypass_webgl_vendor(&self) -> Result<()> {
+        let r = "const getParameter = WebGLRenderingContext.getParameter;
+        WebGLRenderingContext.prototype.getParameter = function(parameter) {
+            // UNMASKED_VENDOR_WEBGL
+            if (parameter === 37445) {
+                return 'Google Inc. (NVIDIA)';
+            }
+            // UNMASKED_RENDERER_WEBGL
+            if (parameter === 37446) {
+                return 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1050 Direct3D11 vs_5_0 ps_5_0, D3D11-27.21.14.5671)';
+            }
+
+            return getParameter(parameter);
+        };";
+
+        self.call_method(Page::AddScriptToEvaluateOnNewDocument {
+            source: r.to_string(),
+            world_name: None,
+            include_command_line_api: None,
+        })?;
+        Ok(())
+    }
+
+    pub fn enable_stealth_mode(&self) -> Result<()> {
+        self.bypass_user_agent()?;
+        self.bypass_wedriver()?;
+        self.bypass_chrome()?;
+        self.bypass_permissions()?;
+        self.bypass_plugins()?;
+        self.bypass_webgl_vendor()?;
+        Ok(())
     }
 }

@@ -1,15 +1,21 @@
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, BufWriter},
+    fs::{self, OpenOptions},
+    io::{self},
     path::{Path, PathBuf},
     str::FromStr,
 };
 
-use anyhow::{Result, anyhow};
+#[cfg(not(target_os = "macos"))]
+use std::fs::File;
+#[cfg(not(target_os = "macos"))]
+use std::io::BufWriter;
+
+use anyhow::{anyhow, Result};
 use directories::ProjectDirs;
 use log::*;
 use ureq;
 use walkdir::WalkDir;
+#[cfg(not(target_os = "macos"))]
 use zip;
 
 pub const CUR_REV: &str = "634997";
@@ -206,7 +212,7 @@ impl Fetcher {
         let mut file = OpenOptions::new().create(true).write(true).open(&path)?;
 
         let resp = ureq::get(&url).call();
-        io::copy(&mut resp.into_reader(), &mut file)?;
+        io::copy(&mut resp?.into_reader(), &mut file)?;
 
         Ok(path)
     }
@@ -235,7 +241,7 @@ impl Fetcher {
         for i in 0..archive.len() {
             let mut file = archive.by_index(i)?;
             let mut out_path = PathBuf::from(extract_path);
-            out_path.push(file.sanitized_name().as_path());
+            out_path.push(file.mangled_name().as_path());
 
             let comment = file.comment();
             if !comment.is_empty() {
@@ -258,7 +264,7 @@ impl Fetcher {
                 );
                 if let Some(p) = out_path.parent() {
                     if !p.exists() {
-                        fs::create_dir_all(&p).unwrap();
+                        fs::create_dir_all(&p)?;
                     }
                 }
                 let mut out_file = BufWriter::new(File::create(&out_path)?);
@@ -270,7 +276,7 @@ impl Fetcher {
                 use std::os::unix::fs::PermissionsExt;
 
                 if let Some(mode) = file.unix_mode() {
-                    fs::set_permissions(&out_path, fs::Permissions::from_mode(mode)).unwrap();
+                    fs::set_permissions(&out_path, fs::Permissions::from_mode(mode))?;
                 }
             }
         }
@@ -312,7 +318,7 @@ impl Fetcher {
 
 fn get_size<U: AsRef<str>>(url: U) -> Result<u64> {
     let resp = ureq::get(url.as_ref()).call();
-    match resp.header("Content-Length") {
+    match resp?.header("Content-Length") {
         Some(len) => Ok(u64::from_str(len)? / 2_u64.pow(20)),
         None => Err(anyhow!("response doesn't include the content length")),
     }
